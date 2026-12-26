@@ -45,6 +45,8 @@ export struct Coroutine {
     Coroutine& operator=(Coroutine&&) = delete;
 
     bool init_stack(void (*trampoline)()) {
+        // Allocate guard page + stack from the mmap region (grows downward in virtual memory).
+        // mmap always returns the lowest address of [ptr, ptr + map_size).
         map_size = kGuardSize + kStackSize;
         void* ptr = ::mmap(nullptr,
                            map_size,
@@ -57,6 +59,8 @@ export struct Coroutine {
             return false;
         }
 
+        // Mark the lowest page PROT_NONE so stack overflows segfault cleanly instead of
+        // silently corrupting neighboring memory.
         if (::mprotect(ptr, kGuardSize, PROT_NONE) != 0) {
             ::munmap(ptr, map_size);
             map_size = 0;
@@ -64,6 +68,8 @@ export struct Coroutine {
         }
 
         map_base = ptr;
+        // x86-64 stacks grow downward (high -> low), so start rsp at the top of the mapping.
+        // reinterpret_cast is compile-time only: treats the pointer bits as an integer address.
         auto stack_end = reinterpret_cast<std::uintptr_t>(map_base) + map_size;
 
         // System V x86-64 ABI: on function entry, rsp % 16 == 8

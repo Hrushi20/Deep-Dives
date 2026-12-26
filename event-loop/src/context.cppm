@@ -5,6 +5,7 @@ module;
 
 export module event_loop:context;
 
+// Field offsets must match the hardcoded [rdi + N] / [rsi + N] offsets in context_switch.S.
 export struct Context {
     std::uint64_t rsp = 0; // offset 0
     std::uint64_t rip = 0; // offset 8
@@ -26,4 +27,6 @@ static_assert(offsetof(Context, r14) == 48);
 static_assert(offsetof(Context, r15) == 56);
 static_assert(sizeof(Context) == 64);
 
+// extern "C" disables C++ name mangling so the linker matches `.global context_switch`
+// in src/context_switch.S. System V AMD64 ABI passes `from` in rdi, `to` in rsi.
 export extern "C" void context_switch(Context* from, Context* to) noexcept;

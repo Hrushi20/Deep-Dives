@@ -38,6 +38,8 @@ public:
 private:
     friend void coroutine_trampoline();
 
+    // Single waiter slot per direction (like Go's netpoll rg/wg): stream fds are a
+    // single ordered byte stream, so at most one reader and one writer wait at a time.
     struct FdWaiters {
         std::unique_ptr<Coroutine> reader;
         std::unique_ptr<Coroutine> writer;

@@ -15,6 +15,8 @@ module;
 module event_loop;
 
 namespace {
+// Non-owning pointer to the Scheduler currently driving this thread, so
+// coroutine_trampoline() can find `current` and `scheduler_ctx`.
 thread_local Scheduler* active_scheduler = nullptr;
 }
 
@@ -22,6 +24,7 @@ void coroutine_trampoline() {
     Scheduler* sched = active_scheduler;
     Coroutine* coro = sched->current.get();
 
+    // Catch exceptions here so they never unwind off the custom 64 KB coroutine stack.
     try {
         coro->entry(*sched);
     } catch (const std::exception& ex) {
@@ -31,6 +34,8 @@ void coroutine_trampoline() {
     }
 
     coro->state = CoroutineState::Finished;
+    // Saving into &coro->ctx is unused (this coroutine never resumes), but context_switch
+    // unconditionally writes to `from` (rdi), so pass a valid sink.
     context_switch(&coro->ctx, &sched->scheduler_ctx);
 }
 
@@ -63,7 +68,11 @@ void Scheduler::yield() {
 
 void Scheduler::update_epoll_interest(int fd, const FdWaiters& waiters) {
     epoll_event ev{};
+    // EPOLLONESHOT disarms the entire fd after a single epoll_wait notification, so
+    // run() must call update_epoll_interest() again if the other direction still waits.
     ev.events = EPOLLONESHOT | EPOLLERR | EPOLLHUP;
+    // Only subscribe to directions that actually have a waiter; subscribing to EPOLLOUT
+    // unconditionally would busy-loop because sockets/pipes are usually writable.
     if (waiters.reader) {
         ev.events |= EPOLLIN;
     }
@@ -72,6 +81,7 @@ void Scheduler::update_epoll_interest(int fd, const FdWaiters& waiters) {
     }
     ev.data.fd = fd;
 
+    // ADD registers a new fd; if epoll already tracks it (EEXIST), MOD updates/re-arms it.
     if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == -1) {
         if (errno == EEXIST) {
             if (::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &ev) == -1) {
@@ -96,6 +106,9 @@ ssize_t Scheduler::async_read(int fd, void* buf, std::size_t count) {
             return -1;
         }
 
+        // EAGAIN / EWOULDBLOCK: kernel receive buffer is empty right now. Park only this
+        // coroutine instead of blocking the thread. Save coro_ctx before std::move(current)
+        // transfers ownership into waiting[fd].reader and leaves `current == nullptr`.
         current->state = CoroutineState::WaitingIO;
         Context* coro_ctx = &current->ctx;
         FdWaiters& waiters = waiting[fd];
@@ -119,6 +132,8 @@ ssize_t Scheduler::async_write(int fd, const void* buf, std::size_t count) {
             return -1;
         }
 
+        // EAGAIN / EWOULDBLOCK: kernel send buffer is completely full (0 bytes fit).
+        // Park until epoll reports EPOLLOUT (space drained); caller loops for partial writes.
         current->state = CoroutineState::WaitingIO;
         Context* coro_ctx = &current->ctx;
         FdWaiters& waiters = waiting[fd];
@@ -145,8 +160,9 @@ void Scheduler::run() {
             context_switch(&scheduler_ctx, &current->ctx);
 
             if (current == nullptr) {
-                // Already moved into waiting[fd] during async_read/async_write
+                // Moved into waiting[fd].{reader,writer} during async_read/async_write
             } else if (current->state == CoroutineState::Finished) {
+                // Destroy and munmap the coroutine stack safely from the scheduler's OS stack
                 current.reset();
             } else if (current->state == CoroutineState::Ready) {
                 ready_queue.push_back(std::move(current));
@@ -187,6 +203,7 @@ void Scheduler::run() {
                     ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
                     waiting.erase(it);
                 } else {
+                    // Re-arm EPOLLONESHOT because firing once disarms the entire fd
                     update_epoll_interest(fd, waiters);
                 }
             }
